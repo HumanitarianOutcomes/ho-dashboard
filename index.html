@@ -509,6 +509,11 @@ function parseMonth(str) {
     const [mm, dd, yyyy] = str.split('/');
     return new Date(parseInt(yyyy), parseInt(mm) - 1, parseInt(dd));
   }
+  // MM/YYYY or M/YYYY format (e.g. "06/2025") — GPR8 HPN
+  if (/^\d{1,2}\/\d{4}$/.test(str)) {
+    const [mm, yyyy] = str.split('/');
+    return new Date(parseInt(yyyy), parseInt(mm) - 1, 1);
+  }
   // Fallback: let Date try to parse it
   const d = new Date(str);
   return isNaN(d) ? null : d;
@@ -1178,14 +1183,13 @@ async function loadHpnData() {
     const data = await fetchCSV(DATA_URLS.gpr8Hpn);
     
     const hpnData = data.map(row => {
-      let date = parseMonth(row['Date']);
-      // Fix 2026 typo
-      if (date && date.getFullYear() === 2026) date.setFullYear(2025);
+      const date = parseMonth(row['Date']);
       const amazon = parseInt(row['Amazon']);
+      const usersRaw = parseInt(row['Users']);
       return {
         month: formatMonthLabel(date),
         views: parseInt(row['View']) || 0,
-        users: parseInt(row['Users']) || 0,
+        users: isNaN(usersRaw) ? null : usersRaw,
         downloads: parseInt(row['HPN GPR8 Downloads']) || 0,
         amazon: isNaN(amazon) || amazon === 0 ? null : amazon
       };
@@ -1201,7 +1205,7 @@ async function loadHpnData() {
 function renderHpnSection(hpnData) {
   const totals = hpnData.reduce((acc, d) => ({
     views: acc.views + d.views,
-    users: acc.users + d.users,
+    users: acc.users + (d.users || 0),
     downloads: acc.downloads + d.downloads,
     amazon: acc.amazon + (d.amazon || 0)
   }), {views:0, users:0, downloads:0, amazon:0});
@@ -1228,7 +1232,7 @@ function renderHpnSection(hpnData) {
   const pad = { top: 40, right: 40, bottom: 50, left: 55 };
   const w = 800 - pad.left - pad.right, h = 340 - pad.top - pad.bottom;
   const months = hpnData.map(d => d.month);
-  const maxVal = Math.max(...hpnData.map(d => Math.max(d.views, d.users))) || 1;
+  const maxVal = Math.max(...hpnData.map(d => Math.max(d.views, d.users || 0))) || 1;
   const n = months.length;
   const x = i => pad.left + (i / Math.max(n - 1, 1)) * w;
   const y = v => pad.top + h - (v / maxVal) * h;
@@ -1238,8 +1242,9 @@ function renderHpnSection(hpnData) {
     svgHtml += `<line x1="${pad.left}" y1="${y(tick)}" x2="${pad.left+w}" y2="${y(tick)}" stroke="#eee"/>`;
     svgHtml += `<text x="${pad.left-8}" y="${y(tick)+4}" text-anchor="end" font-size="10" fill="#999">${tick}</text>`;
   }
+  const labelStep = Math.max(1, Math.ceil(n / 12));
   months.forEach((m, i) => {
-    svgHtml += `<text x="${x(i)}" y="${pad.top+h+25}" text-anchor="middle" font-size="10" fill="#666" font-weight="600">${m}</text>`;
+    if (i % labelStep === 0) svgHtml += `<text x="${x(i)}" y="${pad.top+h+25}" text-anchor="middle" font-size="10" fill="#666" font-weight="600">${m}</text>`;
   });
   
   const metrics = [
@@ -1250,11 +1255,15 @@ function renderHpnSection(hpnData) {
   
   metrics.forEach(m => {
     const vals = hpnData.map(d => d[m.key]);
-    const pts = vals.map((v, i) => `${x(i)},${y(v)}`).join(' ');
-    svgHtml += `<polyline points="${pts}" fill="none" stroke="${m.color}" stroke-width="2.5" stroke-linejoin="round"/>`;
+    // Draw a line through each run of months that have data (blank cells leave a gap, not a zero)
+    let run = [];
+    const flush = () => { if (run.length) svgHtml += `<polyline points="${run.join(' ')}" fill="none" stroke="${m.color}" stroke-width="2.5" stroke-linejoin="round"/>`; run = []; };
+    vals.forEach((v, i) => { if (v === null) flush(); else run.push(`${x(i)},${y(v)}`); });
+    flush();
     vals.forEach((v, i) => {
+      if (v === null) return;
       svgHtml += `<circle cx="${x(i)}" cy="${y(v)}" r="5" fill="#fff" stroke="${m.color}" stroke-width="2.5" onmouseenter="showTooltip(event,'${v} (${months[i]})')" onmouseleave="hideTooltip()" style="cursor:pointer"/>`;
-      const closeToOther = metrics.some(other => other.key !== m.key && Math.abs(hpnData[i][other.key] - v) < 80);
+      const closeToOther = metrics.some(other => other.key !== m.key && hpnData[i][other.key] !== null && Math.abs(hpnData[i][other.key] - v) < 80);
       if (!closeToOther || m.key === 'views') {
         svgHtml += `<text x="${x(i)}" y="${y(v) + m.labelOffset}" text-anchor="middle" font-size="9" font-weight="700" fill="${m.color}">${v}</text>`;
       }
