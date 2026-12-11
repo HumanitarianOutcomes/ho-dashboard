@@ -331,11 +331,20 @@ body { font-family: 'DM Sans', sans-serif; background: var(--mist); color: var(-
   <div class="section" id="gdhoSection">
     <div class="section-header">
       <div>
-        <div class="section-title">GDHO</div>
-        <div class="section-subtitle">Global Database of Humanitarian Organisations</div>
+        <div class="section-title">GDHO — Searches by Type</div>
+        <div class="section-subtitle">Global Database of Humanitarian Organisations · page views</div>
       </div>
     </div>
     <div id="gdhoContent"><div class="loading"><div class="loading-spinner"></div>Loading GDHO data...</div></div>
+  </div>
+  <div class="section" id="gdhoSearchSection">
+    <div class="section-header">
+      <div>
+        <div class="section-title">GDHO — What Users Search For</div>
+        <div class="section-subtitle">Filters chosen in database searches · follows the date range above</div>
+      </div>
+    </div>
+    <div id="gdhoSearchContent"><div class="loading"><div class="loading-spinner"></div>Loading...</div></div>
   </div>
 </div>
 
@@ -1522,17 +1531,32 @@ function renderHdxSection(hdxData) {
 
 // ========== YOUTUBE SECTION ==========
 let ytAllData = [];
+let ytAsOf = null;
 
 async function loadYtData() {
   try {
     const data = await fetchCSV(DATA_URLS.youtube);
     
-    ytAllData = data.map(r => ({
-      name: r['Video name']?.trim(),
-      uploaded: r['Uploaded'],
-      uploadedDate: parseMonth(r['Uploaded']),
-      views: parseInt(r['Views']) || 0
-    })).filter(d => d.name).sort((a, b) => b.views - a.views);
+    // The sheet logs a snapshot of each video's cumulative views on each 'Date'.
+    // Keep only the most recent snapshot per video so each video appears once.
+    const latestByVideo = {};
+    data.forEach(r => {
+      const name = r['Video name']?.trim();
+      if (!name) return;
+      const snap = parseMonth(r['Date']);
+      const rec = {
+        name,
+        uploaded: r['Uploaded'],
+        uploadedDate: parseMonth(r['Uploaded']),
+        views: parseInt(r['Views']) || 0,
+        snapDate: snap
+      };
+      const prev = latestByVideo[name];
+      if (!prev || (snap && (!prev.snapDate || snap > prev.snapDate))) latestByVideo[name] = rec;
+    });
+    ytAllData = Object.values(latestByVideo).sort((a, b) => b.views - a.views);
+    const snaps = ytAllData.map(d => d.snapDate).filter(Boolean);
+    ytAsOf = snaps.length ? new Date(Math.max(...snaps)) : null;
     
     renderYtSection();
     updateLoadStatus();
@@ -1585,7 +1609,8 @@ function renderYtSection() {
     });
     gridHtml += '</div>';
     document.getElementById('ytGridContent').innerHTML = gridHtml;
-    document.getElementById('ytFooter').textContent = `Showing ${filtered.length} of ${ytAllData.length} videos${startY === endY ? ' from ' + startY : ' (' + startY + '–' + endY + ')'}`;
+    const asOfText = ytAsOf ? ` · Views as of ${ytAsOf.getDate()} ${formatMonthLabel(ytAsOf)}` : '';
+    document.getElementById('ytFooter').textContent = `Showing ${filtered.length} of ${ytAllData.length} videos${startY === endY ? ' from ' + startY : ' (' + startY + '–' + endY + ')'}${asOfText}`;
   }
   
   document.getElementById('ytYearStart').addEventListener('change', () => {
@@ -1675,28 +1700,73 @@ function buildDateRangeControl(idPrefix, allMonths) {
 }
 
 // ========== GDHO SECTION ==========
-let gdhoState = { raw: [], allMonths: [] };
+// The sheet's "Clean name" categories, grouped for the overview chart.
+// Anything not listed falls into "Other pages"; internal traffic is excluded and shown as a caption.
+const GDHO_INTERNAL = new Set(['Other / Noise', 'User Login', 'Admin', 'Node Edit', 'User - 2FA', 'GDHO Users']);
+const GDHO_INFO_PAGES = new Set(['GDHO About', 'GDHO Process Summary', 'GDHO Methodology', 'Report - HQ', 'Report - Countries', 'Contact', 'Organization Detail']);
+function gdhoGroup(clean) {
+  if (GDHO_INTERNAL.has(clean)) return null;
+  if (clean === 'Search Landing') return 'Search page visits';
+  if (clean.startsWith('Search - ')) return 'Searches run';
+  if (clean === 'Graphics') return 'Graphics';
+  if (clean === 'JSON / API Endpoint') return 'Data access (JSON / API)';
+  if (GDHO_INFO_PAGES.has(clean)) return 'Information pages';
+  return 'Other pages';
+}
+
+// Search filters encoded in the page address (e.g. ?countries[0]=AF&sector[0]=Refugees)
+const GDHO_FACETS = [
+  { key: 'countries',   label: 'Countries of operation' },
+  { key: 'sector',      label: 'Sectors' },
+  { key: 'org_type',    label: 'Organisation types' },
+  { key: 'hq_location', label: 'HQ locations' }
+];
+// Keyword searches beginning with "test" are HO's own test searches and are treated as internal traffic
+function gdhoIsTestSearch(url) {
+  if (!url || !url.includes('keyword=')) return false;
+  try { const k = new URLSearchParams(url.slice(url.indexOf('?') + 1)).get('keyword'); return !!k && /^test/i.test(k.trim()); }
+  catch (e) { return false; }
+}
+let gdhoRegionNames = null;
+try { gdhoRegionNames = new Intl.DisplayNames(['en'], { type: 'region' }); } catch (e) {}
+function gdhoCountryName(code) {
+  if (!/^[A-Z]{2}$/.test(code)) return code;
+  try { return (gdhoRegionNames && gdhoRegionNames.of(code)) || code; } catch (e) { return code; }
+}
+function gdhoParseFilters(url) {
+  const out = [];
+  if (!url || !url.includes('/gdho/search') || !url.includes('?')) return out;
+  let params;
+  try { params = new URLSearchParams(url.slice(url.indexOf('?') + 1)); } catch (e) { return out; }
+  for (const [k, v] of params) {
+    const key = k.replace(/\[.*\]$/, '');
+    if (!GDHO_FACETS.some(f => f.key === key)) continue;
+    let val = (v || '').trim();
+    if (!val || val.toLowerCase() === 'all') continue;
+    if (key === 'keyword') { val = val.toLowerCase().replace(/\s+/g, ' '); if (val.length < 2) continue; }
+    out.push({ key, val });
+  }
+  return out;
+}
+
+let gdhoState = { raw: [], allMonths: [], facet: 'countries' };
 
 async function loadGdhoData() {
   try {
     const data = await fetchCSV(DATA_URLS.gdho);
-    
-    // Capture per-row records so we can filter by date
     const raw = [];
     const monthsSet = new Set();
     data.forEach(row => {
-      const name = row['Cleaned Name']?.trim();
+      const clean = (row['Clean name'] || row['Cleaned Name'] || '').trim();
       const month = parseMonth(row['Month']);
       const count = parseInt(row['Count']) || 0;
-      if (name && name !== 'GDHO Search' && name !== 'GDHO Search Results' && month) {
-        raw.push({ name, month, count });
-        monthsSet.add(month.getTime());
-      }
+      if (!clean || !month || count === 0) return;
+      const group = gdhoIsTestSearch(row['Name']) ? null : gdhoGroup(clean);
+      raw.push({ clean, group, month, t: month.getTime(), count, filters: group ? gdhoParseFilters(row['Name']) : [] });
+      monthsSet.add(month.getTime());
     });
-    
     gdhoState.raw = raw;
     gdhoState.allMonths = [...monthsSet].sort().map(t => new Date(t));
-    
     renderGdhoSection();
     updateLoadStatus();
   } catch (err) {
@@ -1704,46 +1774,91 @@ async function loadGdhoData() {
   }
 }
 
-function aggregateGdho(startT, endT) {
-  const byName = {};
-  gdhoState.raw.forEach(d => {
-    const t = d.month.getTime();
-    if (t < startT || t > endT) return;
-    byName[d.name] = (byName[d.name] || 0) + d.count;
+function gdhoBars(items, max, limit) {
+  let html = '';
+  items.slice(0, limit).forEach((d, i) => {
+    html += `<div class="hbar-row"><div class="hbar-rank">${i+1}</div><div class="hbar-label" title="${d.name}">${d.name}</div><div class="hbar-track"><div class="hbar-fill" style="width:${(d.total/max*100).toFixed(1)}%"></div></div><div class="hbar-value">${formatNum(d.total)}</div></div>`;
   });
-  return Object.entries(byName).map(([name, total]) => ({ name, total })).filter(d => d.total > 0).sort((a, b) => b.total - a.total);
+  return html;
 }
 
 function renderGdhoSection() {
   if (gdhoState.allMonths.length === 0) {
     document.getElementById('gdhoContent').innerHTML = '<div class="placeholder"><div class="placeholder-icon">📊</div><div class="placeholder-text">No GDHO data available yet.</div></div>';
+    document.getElementById('gdhoSearchContent').innerHTML = '';
     return;
   }
-  
   const ctrl = buildDateRangeControl('gdho', gdhoState.allMonths);
-  document.getElementById('gdhoContent').innerHTML = `${ctrl.html}<div id="gdhoBars"></div>`;
-  
-  function paint(startT, endT) {
-    const gdhoData = aggregateGdho(startT, endT);
-    if (gdhoData.length === 0) {
-      document.getElementById('gdhoBars').innerHTML = '<div class="placeholder"><div class="placeholder-icon">📊</div><div class="placeholder-text">No data in selected range.</div></div>';
-      return;
-    }
-    const maxTotal = gdhoData[0].total;
-    let html = '';
-    gdhoData.slice(0, 30).forEach((d, i) => {
-      html += `<div class="hbar-row"><div class="hbar-rank">${i+1}</div><div class="hbar-label" title="${d.name}">${d.name}</div><div class="hbar-track"><div class="hbar-fill" style="width:${(d.total/maxTotal*100).toFixed(1)}%"></div></div><div class="hbar-value">${formatNum(d.total)}</div></div>`;
+  document.getElementById('gdhoContent').innerHTML = `${ctrl.html}<div class="kpi-grid" id="gdhoKpis"></div><div id="gdhoBars"></div><div id="gdhoCaption"></div>`;
+  document.getElementById('gdhoSearchContent').innerHTML = `
+    <div class="view-toggle" style="margin-bottom:16px;flex-wrap:wrap;">
+      ${GDHO_FACETS.map(f => `<button class="toggle-btn${f.key === gdhoState.facet ? ' active' : ''}" data-facet="${f.key}">${f.label}</button>`).join('')}
+    </div>
+    <div id="gdhoFacetBars"></div><div id="gdhoFacetCaption"></div>`;
+
+  let range = [gdhoState.allMonths[0].getTime(), gdhoState.allMonths[gdhoState.allMonths.length - 1].getTime()];
+
+  function paint() {
+    const [s, e] = range;
+    const rows = gdhoState.raw.filter(d => d.t >= s && d.t <= e);
+    // Overview
+    const byGroup = {}, bySearchType = {};
+    let internal = 0, total = 0;
+    rows.forEach(d => {
+      if (!d.group) { internal += d.count; return; }
+      total += d.count;
+      byGroup[d.group] = (byGroup[d.group] || 0) + d.count;
+      if (d.group === 'Searches run') bySearchType[d.clean.replace(/^Search - /, '')] = (bySearchType[d.clean.replace(/^Search - /, '')] || 0) + d.count;
     });
-    if (gdhoData.length > 30) {
-      html += `<div style="text-align:center;padding:12px;color:var(--slate);font-size:11px;">Showing top 30 of ${gdhoData.length} items</div>`;
-    }
-    document.getElementById('gdhoBars').innerHTML = html;
+    const toList = o => Object.entries(o).map(([name, total]) => ({ name, total })).filter(x => x.total > 0).sort((a, b) => b.total - a.total);
+    const searchTypes = toList(bySearchType);
+    const g = n => byGroup[n] || 0;
+    document.getElementById('gdhoKpis').innerHTML = `
+      <div class="kpi-card navy"><div class="kpi-label">Search Page Visits</div><div class="kpi-value">${formatNum(g('Search page visits'))}</div></div>
+      <div class="kpi-card teal"><div class="kpi-label">Searches Run</div><div class="kpi-value">${formatNum(g('Searches run'))}</div></div>
+      <div class="kpi-card accent"><div class="kpi-label">Graphics Views</div><div class="kpi-value">${formatNum(g('Graphics'))}</div></div>
+      <div class="kpi-card gold"><div class="kpi-label">Data Access (JSON/API)</div><div class="kpi-value">${formatNum(g('Data access (JSON / API)'))}</div></div>`;
+    const list = searchTypes;
+    document.getElementById('gdhoBars').innerHTML = list.length
+      ? gdhoBars(list, list[0].total, 30)
+      : '<div class="placeholder"><div class="placeholder-icon">📊</div><div class="placeholder-text">No data in selected range.</div></div>';
+    const otherPublic = g('Information pages') + g('Other pages');
+    let caption = `Searches by type, counted from search results pages (arrivals on the search page itself are shown separately above).`;
+    if ((bySearchType['by Keyword'] || 0) > 0) caption += ` Keyword search counts are likely to include automated (non-human) traffic, particularly around March 2025, so the keyword figure and the Searches Run total should be read as upper estimates.`;
+    if (otherPublic > 0) caption += ` Information pages (About, Methodology, Reports, Contact): <strong>${formatNum(otherPublic)}</strong> views.`;
+    if (internal > 0) caption += ` Internal and non-public traffic (admin, logins, edits, test searches, noise) excluded: <strong>${formatNum(internal)}</strong> views.`;
+    document.getElementById('gdhoCaption').innerHTML = `<div class="chart-caption">${caption}</div>`;
+
+    // What users search for
+    const facet = gdhoState.facet;
+    const byVal = {};
+    let searchesWithFacet = 0;
+    rows.forEach(d => {
+      const vals = d.filters.filter(f => f.key === facet);
+      if (!vals.length) return;
+      searchesWithFacet += d.count;
+      vals.forEach(f => { byVal[f.val] = (byVal[f.val] || 0) + d.count; });
+    });
+    const label = v => facet === 'countries' || facet === 'hq_location' ? gdhoCountryName(v) : v;
+    const facetList = Object.entries(byVal).map(([v, total]) => ({ name: label(v), total })).sort((a, b) => b.total - a.total);
+    document.getElementById('gdhoFacetBars').innerHTML = facetList.length
+      ? gdhoBars(facetList, facetList[0].total, 10)
+      : '<div class="placeholder"><div class="placeholder-icon">🔍</div><div class="placeholder-text">No searches using this filter in the selected range.</div></div>';
+    const facetName = GDHO_FACETS.find(f => f.key === facet).label.toLowerCase();
+    let cap = `Top 10 of <strong>${formatNum(facetList.length)}</strong> ${facetName} · <strong>${formatNum(searchesWithFacet)}</strong> search views used this filter. A single search can select several values, so each value is counted every time it was chosen.`;
+    document.getElementById('gdhoFacetCaption').innerHTML = `<div class="chart-caption">${cap}</div>`;
   }
-  
-  ctrl.init('#gdhoContent', paint);
-  const first = gdhoState.allMonths[0].getTime();
-  const last = gdhoState.allMonths[gdhoState.allMonths.length - 1].getTime();
-  paint(first, last);
+
+  ctrl.init('#gdhoContent', (s, e) => { range = [s, e]; paint(); });
+  document.querySelectorAll('#gdhoSearchContent [data-facet]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#gdhoSearchContent [data-facet]').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      gdhoState.facet = btn.dataset.facet;
+      paint();
+    });
+  });
+  paint();
 }
 
 // ========== HO LANDING SECTION ==========
@@ -1826,6 +1941,8 @@ function renderHoLandingSection() {
 // ========== GPR8 MICRO USERS SECTION ==========
 // Page values to exclude from the top-pages bar list
 const MICRO_USERS_PAGE_NOISE = new Set(['Other / Noise']);
+// Cells where a sheet formula hadn't resolved when the CSV was published ("Loading...", "#ERROR!", "#N/A", etc.)
+function isUnresolvedCell(v) { return /^(loading\.*|#[a-z\/0!?]+!?)$/i.test((v || '').trim()); }
 
 async function loadMicroUsersData() {
   try {
@@ -1835,19 +1952,22 @@ async function loadMicroUsersData() {
     // Roll-up language buckets (chart) and translate-only buckets (caption)
     const officialLang = {};   // EN, FR, SP, AR — counts include Google Translate (FR/SP/AR)
     const translateOnly = {};  // Google Translate (RU), (PL), (BN), etc.
+    let unresolvedPageUsers = 0, unresolvedLangUsers = 0;
     
     data.forEach(row => {
       const page = row['Page']?.trim();
       const users = parseInt(row['Total users']) || 0;
       const lang = row['Language']?.trim().toUpperCase();
       
-      // Build page-level bar list — exclude Other/Noise
-      if (page && !MICRO_USERS_PAGE_NOISE.has(page)) {
+      // Build page-level bar list — exclude Other/Noise and unresolved sheet cells
+      if (page && isUnresolvedCell(page)) unresolvedPageUsers += users;
+      else if (page && !MICRO_USERS_PAGE_NOISE.has(page)) {
         byPage[page] = (byPage[page] || 0) + users;
       }
       
-      // Build language buckets
-      if (lang && users > 0) {
+      // Build language buckets — unresolved sheet cells are counted separately, not charted
+      if (lang && users > 0 && isUnresolvedCell(lang)) { unresolvedLangUsers += users; }
+      else if (lang && users > 0) {
         if (lang === 'EN') {
           officialLang['EN'] = (officialLang['EN'] || 0) + users;
         } else if (lang === 'FR' || lang === 'GOOGLE TRANSLATE (FR)') {
@@ -1880,15 +2000,15 @@ async function loadMicroUsersData() {
       .map(([code, total]) => ({ code, name: langDisplay(code), total }))
       .sort((a, b) => b.total - a.total);
     
-    renderMicroUsersSection(microUsersData);
-    renderMicroUsersLanguages(officialLangData, translateOnlyData);
+    renderMicroUsersSection(microUsersData, unresolvedPageUsers);
+    renderMicroUsersLanguages(officialLangData, translateOnlyData, unresolvedLangUsers);
     updateLoadStatus();
   } catch (err) {
     document.getElementById('microUsersContent').innerHTML = `<div class="error-msg">Error loading GPR8 Micro Users: ${err.message}</div>`;
   }
 }
 
-function renderMicroUsersSection(microUsersData) {
+function renderMicroUsersSection(microUsersData, unresolvedUsers = 0) {
   if (microUsersData.length === 0) {
     document.getElementById('microUsersContent').innerHTML = '<div class="placeholder"><div class="placeholder-icon">📊</div><div class="placeholder-text">No GPR8 Microsite Users data available yet.</div></div>';
     return;
@@ -1902,10 +2022,13 @@ function renderMicroUsersSection(microUsersData) {
   if (microUsersData.length > 30) {
     html += `<div style="text-align:center;padding:12px;color:var(--slate);font-size:11px;">Showing top 30 of ${microUsersData.length} pages</div>`;
   }
+  if (unresolvedUsers > 0) {
+    html += `<div class="chart-caption">Users on pages not yet classified in the source sheet (excluded from chart): <strong>${formatNum(unresolvedUsers)}</strong>.</div>`;
+  }
   document.getElementById('microUsersContent').innerHTML = html;
 }
 
-function renderMicroUsersLanguages(officialLang, translateOnly) {
+function renderMicroUsersLanguages(officialLang, translateOnly, unresolvedUsers = 0) {
   if (!officialLang || officialLang.length === 0) {
     document.getElementById('microUsersLangContent').innerHTML = '<div class="placeholder"><div class="placeholder-icon">📊</div><div class="placeholder-text">No language data available.</div></div>';
     return;
@@ -1923,6 +2046,9 @@ function renderMicroUsersLanguages(officialLang, translateOnly) {
     html += `<div class="chart-caption">Also accessed via Google Translate: <strong>${captionPairs}</strong>.</div>`;
   } else {
     html += `<div class="chart-caption">Total users in selection: <strong>${formatNum(total)}</strong>.</div>`;
+  }
+  if (unresolvedUsers > 0) {
+    html += `<div class="chart-caption">Users with language not yet classified in the source sheet (excluded from chart): <strong>${formatNum(unresolvedUsers)}</strong>.</div>`;
   }
   document.getElementById('microUsersLangContent').innerHTML = html;
 }
